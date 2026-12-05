@@ -1,0 +1,14 @@
+# Core Web Framework
+streamlit>=1.38.0
+
+# PDF Parsing & Export (ATS CV Studio)
+pypdf>=4.2.0
+fpdf2>=2.7.9
+
+# Gemini AI SDKs (Optional Live Mode & Previous Version Compatibility)
+google-genai>=0.3.0
+google-generativeai>=0.8.0
+
+# Data & Environment Utilities
+pandas>=2.0.0
+python-dotenv>=1.0.0
