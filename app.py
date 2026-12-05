@@ -3,8 +3,18 @@ import re
 import textwrap
 from datetime import datetime
 import streamlit as st
-from fpdf import FPDF
-from PIL import Image, ImageDraw, ImageFont
+
+try:
+    from fpdf import FPDF
+    HAS_FPDF = True
+except ImportError:
+    HAS_FPDF = False
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
 
 try:
     from pypdf import PdfReader
@@ -256,10 +266,10 @@ footer {visibility: hidden;}
 )
 
 # ---------------------------------------------------------
-# PDF & JPG EXPORT GENERATORS
+# CRASH-PROOF PDF & JPG EXPORT GENERATORS
 # ---------------------------------------------------------
 def safe_latin1(text: str) -> str:
-    clean = re.sub(r"<[^>]+>", "", text)
+    clean = re.sub(r"<[^>]+>", "", str(text))
     replacements = {
         "•": "-",
         "–": "-",
@@ -283,56 +293,142 @@ def safe_latin1(text: str) -> str:
     return clean.encode("latin-1", "ignore").decode("latin-1")
 
 
+def _pure_python_pdf(title: str, subtitle: str, sections: list) -> bytes:
+    """Zero-dependency valid PDF 1.4 generator."""
+    lines = [title, subtitle, "-" * 65, ""]
+    for heading, body in sections:
+        lines.append(heading.upper())
+        for raw in body.splitlines():
+            lines.extend(textwrap.wrap(raw, width=82) or [""])
+        lines.append("")
+
+    pages_lines = [lines[i : i + 52] for i in range(0, max(len(lines), 1), 52)]
+    objects = [b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"]
+
+    page_obj_nums = []
+    next_obj = 4
+    page_entries = []
+
+    for p_lines in pages_lines:
+        p_num = next_obj
+        c_num = next_obj + 1
+        next_obj += 2
+        page_obj_nums.append(p_num)
+
+        stream_cmds = ["BT", "/F1 10 Tf", "45 790 Td", "13.5 TL"]
+        for idx, line in enumerate(p_lines):
+            escaped = safe_latin1(line).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            if idx == 0:
+                stream_cmds.append(f"({escaped}) Tj")
+            else:
+                stream_cmds.append(f"T* ({escaped}) Tj")
+        stream_cmds.append("ET")
+        stream_bytes = "\n".join(stream_cmds).encode("latin-1")
+
+        page_obj = (
+            f"{p_num} 0 obj\n"
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {c_num} 0 R >>\n"
+            f"endobj\n"
+        ).encode("latin-1")
+
+        content_obj = (
+            f"{c_num} 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("latin-1")
+            + stream_bytes
+            + b"\nendstream\nendobj\n"
+        )
+        page_entries.append((page_obj, content_obj))
+
+    kids_str = " ".join(f"{n} 0 R" for n in page_obj_nums)
+    objects.append(
+        f"2 0 obj\n<< /Type /Pages /Kids [{kids_str}] /Count {len(page_obj_nums)} >>\nendobj\n".encode("latin-1")
+    )
+    objects.append(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+
+    for p_obj, c_obj in page_entries:
+        objects.append(p_obj)
+        objects.append(c_obj)
+
+    header = b"%PDF-1.4\n"
+    body = bytearray()
+    offsets = [0]
+    current_offset = len(header)
+
+    for obj in objects:
+        offsets.append(current_offset)
+        body.extend(obj)
+        current_offset += len(obj)
+
+    xref_offset = current_offset
+    xref = [f"xref\n0 {len(offsets)}\n".encode("latin-1"), b"0000000000 65535 f \n"]
+    for off in offsets[1:]:
+        xref.append(f"{off:010d} 00000 n \n".encode("latin-1"))
+
+    trailer = (
+        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\n"
+        f"startxref\n{xref_offset}\n%%EOF\n"
+    ).encode("latin-1")
+
+    return header + bytes(body) + b"".join(xref) + trailer
+
+
 def create_pdf_bytes(title: str, subtitle: str, sections: list) -> bytes:
-    pdf = FPDF(orientation="P", unit="mm", format="A4")
-    pdf.set_margins(15, 15, 15)
-    pdf.set_auto_page_break(auto=True, margin=15)
-    pdf.add_page()
+    if not HAS_FPDF:
+        return _pure_python_pdf(title, subtitle, sections)
+    try:
+        pdf = FPDF(orientation="P", unit="mm", format="A4")
+        pdf.set_margins(15, 15, 15)
+        pdf.set_auto_page_break(auto=True, margin=15)
+        pdf.add_page()
 
-    pdf.set_fill_color(5, 14, 10)
-    pdf.rect(0, 0, 210, 34, style="F")
-    pdf.set_fill_color(16, 185, 129)
-    pdf.rect(0, 34, 210, 2.5, style="F")
+        pdf.set_fill_color(5, 14, 10)
+        pdf.rect(0, 0, 210, 34, style="F")
+        pdf.set_fill_color(16, 185, 129)
+        pdf.rect(0, 34, 210, 2.5, style="F")
 
-    pdf.set_xy(15, 9)
-    pdf.set_font("Helvetica", "B", 16)
-    pdf.set_text_color(255, 255, 255)
-    pdf.cell(0, 8, safe_latin1(title), ln=True)
-
-    pdf.set_x(15)
-    pdf.set_font("Helvetica", "", 10)
-    pdf.set_text_color(167, 243, 208)
-    pdf.cell(0, 6, safe_latin1(subtitle), ln=True)
-
-    pdf.set_y(44)
-
-    for sec_title, sec_body in sections:
-        pdf.set_x(15)
-        pdf.set_font("Helvetica", "B", 11.5)
-        pdf.set_text_color(5, 150, 105)
-        pdf.cell(0, 7, safe_latin1(sec_title.upper()), ln=True)
-
-        y_line = pdf.get_y()
-        pdf.set_draw_color(209, 250, 229)
-        pdf.line(15, y_line, 195, y_line)
-        pdf.ln(2.5)
+        pdf.set_xy(15, 9)
+        pdf.set_font("Helvetica", "B", 16)
+        pdf.set_text_color(255, 255, 255)
+        pdf.cell(0, 8, safe_latin1(title), ln=True)
 
         pdf.set_x(15)
         pdf.set_font("Helvetica", "", 10)
-        pdf.set_text_color(15, 23, 42)
-        pdf.multi_cell(180, 5.5, safe_latin1(sec_body.strip()))
-        pdf.ln(4)
+        pdf.set_text_color(167, 243, 208)
+        pdf.cell(0, 6, safe_latin1(subtitle), ln=True)
 
-    pdf.set_y(-14)
-    pdf.set_font("Helvetica", "I", 8)
-    pdf.set_text_color(100, 116, 139)
-    pdf.cell(0, 5, f"RozgarAI Pakistan Edition | {datetime.now().strftime('%d %b %Y')}", align="C")
+        pdf.set_y(44)
 
-    raw = pdf.output()
-    return bytes(raw) if isinstance(raw, (bytes, bytearray)) else raw.encode("latin-1")
+        for sec_title, sec_body in sections:
+            pdf.set_x(15)
+            pdf.set_font("Helvetica", "B", 11.5)
+            pdf.set_text_color(5, 150, 105)
+            pdf.cell(0, 7, safe_latin1(sec_title.upper()), ln=True)
+
+            y_line = pdf.get_y()
+            pdf.set_draw_color(209, 250, 229)
+            pdf.line(15, y_line, 195, y_line)
+            pdf.ln(2.5)
+
+            pdf.set_x(15)
+            pdf.set_font("Helvetica", "", 10)
+            pdf.set_text_color(15, 23, 42)
+            pdf.multi_cell(180, 5.5, safe_latin1(sec_body.strip()))
+            pdf.ln(4)
+
+        pdf.set_y(-14)
+        pdf.set_font("Helvetica", "I", 8)
+        pdf.set_text_color(100, 116, 139)
+        pdf.cell(0, 5, f"RozgarAI Pakistan Edition | {datetime.now().strftime('%d %b %Y')}", align="C")
+
+        raw = pdf.output()
+        return bytes(raw) if isinstance(raw, (bytes, bytearray)) else raw.encode("latin-1")
+    except Exception:
+        return _pure_python_pdf(title, subtitle, sections)
 
 
 def create_jpg_bytes(title: str, subtitle: str, sections: list) -> bytes:
+    if not HAS_PIL:
+        return b""
     width, height = 1240, 1754
     img = Image.new("RGB", (width, height), color=(255, 255, 255))
     draw = ImageDraw.Draw(img)
@@ -590,4 +686,312 @@ def build_rozgar_reply(user_query: str, forced_feature: str = None) -> dict:
         return {
             "feature": "DAILY HUSTLE",
             "html": html,
-            "export_title": "STUDENT FREELANCER DAILY HUSTLE
+            "export_title": "STUDENT FREELANCER DAILY HUSTLE PLAN",
+            "export_sub": "Productivity & Earning Routine | RozgarAI",
+            "export_sections": export_sections,
+            "file_prefix": "RozgarAI_Daily_Hustle",
+        }
+
+    if feature == "RESOURCES":
+        st.session_state.earning_potential = "Rs 90k"
+        st.session_state.earning_pct = 76
+        html = (
+            "<p><strong>Assalam-o-Alaikum!</strong> It is great to see you taking the initiative to level up. <strong>Shabash!</strong> Investing in your skills is the only way to beat inflation and build a solid future in Pakistan.</p>"
+            "<ul>"
+            '<li><strong>1. Short-Form Video Editing (Reels/TikToks)</strong><br>💰 <strong>Income:</strong> PKR 40,000 – 150,000+ per month.<br>📺 <strong>Where to learn:</strong> Search YouTube for <em>"CapCut Desktop Tutorial"</em> or <em>"Ali Abdaal Video Editing Guide"</em>.</li>'
+            "<li><strong>2. Shopify &amp; Local E-Commerce (White Label / Dropshipping)</strong><br>💡 <strong>Why it works in PK:</strong> With platforms like <strong>Markaz</strong> or <strong>Zarya</strong>, you can start a business without huge stock.<br>💰 <strong>Income:</strong> PKR 50,000 – 200,000+ / month.</li>"
+            "<li><strong>3. AI Apps &amp; Python Automation</strong><br>💰 <strong>Income:</strong> PKR 90,000 – 250,000+ / month.<br>📺 <strong>Where to learn:</strong> Google AI Studio, Python Streamlit tutorials, and Kaggle free micro-courses.</li>"
+            "</ul>"
+        )
+        export_sections = [
+            ("Curated Free Learning Tracks", "1. Short-Form Video Editing (CapCut Desktop + Freelancing)\n2. Local E-Commerce & Shopify (Markaz / Zarya)\n3. AI & Python Web Apps (Google AI Studio + Streamlit)"),
+        ]
+        return {
+            "feature": "RESOURCES",
+            "html": html,
+            "export_title": "ROZGARAI CURATED LEARNING RESOURCES",
+            "export_sub": "Zero-Cost High-Income Tracks | Pakistan Edition",
+            "export_sections": export_sections,
+            "file_prefix": "RozgarAI_Resources",
+        }
+
+    if feature == "HIRE TALENT":
+        html = (
+            "<p><strong>Assalam-o-Alaikum!</strong> Apne startup ya agency ke liye vetted Pakistani freelancers aur students hire karne ke liye neeche diya gaya <strong>Job Brief Template</strong> use karein:</p>"
+            "<ul>"
+            "<li><strong>Role Title:</strong> Junior AI / Web App Developer or Social Media Designer</li>"
+            "<li><strong>Engagement Type:</strong> Project-Based / Remote Internship / Monthly Retainer</li>"
+            "<li><strong>Budget Range:</strong> PKR 35,000 – 120,000 / month (or Fixed Milestone in USD/PKR)</li>"
+            "<li><strong>Screening Rule:</strong> Always ask applicants for <strong>1 live link</strong> (GitHub, Behance, or Drive) instead of lengthy cover letters.</li>"
+            "</ul>"
+            "<p>➡️ <strong>Next Step:</strong> Download the structured Job Post PDF below and share it on LinkedIn and Pakistani developer communities.</p>"
+        )
+        export_sections = [
+            ("Job Posting Template", "Role: AI / Web / Creative Specialist\nLocation: Remote (Pakistan)\nScreening Requirement: Mandatory live portfolio link + 48-hour trial task"),
+        ]
+        return {
+            "feature": "HIRE TALENT",
+            "html": html,
+            "export_title": "TALENT HIRING BRIEF",
+            "export_sub": "Verified Pakistani Talent Network | RozgarAI",
+            "export_sections": export_sections,
+            "file_prefix": "RozgarAI_Hire_Brief",
+        }
+
+    if feature == "APP ROADMAP":
+        html = (
+            "<p><strong>RozgarAI Pakistan Edition — Product Evolution:</strong></p>"
+            "<ul>"
+            "<li><strong>Phase 1 (Active Now):</strong> Skill Finder, ATS CV Maker, 30-Day Execution Roadmap, Proposal Generator, Interview Prep &amp; Student Daily Hustle.</li>"
+            "<li><strong>Phase 2 (In Rollout):</strong> Direct Urdu Voice &amp; Roman Urdu Conversational Mentor + Verified Pakistani Remote Job Board.</li>"
+            "<li><strong>Phase 3 (Upcoming):</strong> Direct Employer-to-Student Micro-Gigs with JazzCash / SadaPay / Raast milestone tracking.</li>"
+            "</ul>"
+        )
+        export_sections = [
+            ("RozgarAI Product Roadmap", "Phase 1: AI Career Co-Pilot & PDF/JPG Exports\nPhase 2: Regional Language Support & Live Job Radar\nPhase 3: Local Payment Integrated Micro-Gigs"),
+        ]
+        return {
+            "feature": "APP ROADMAP",
+            "html": html,
+            "export_title": "ROZGARAI PRODUCT ROADMAP",
+            "export_sub": "Empowering Pakistani Youth & Freelancers",
+            "export_sections": export_sections,
+            "file_prefix": "RozgarAI_Roadmap",
+        }
+
+    # DEFAULT: SKILL FINDER
+    st.session_state.earning_potential = "Rs 65k"
+    st.session_state.earning_pct = 65
+    html = (
+        "<p><strong>Assalam-o-Alaikum!</strong> Pakistani market aur international remote clients ke mutabiq yeh 2 high-demand skills aap aaj hi shuru kar sakte hain:</p>"
+        "<h4>1. Virtual Assistant (General Admin / Data Entry / Amazon VA)</h4>"
+        "<ul>"
+        "<li>💰 <strong>Potential Income:</strong> PKR 30,000 – 65,000 / month.</li>"
+        '<li>💡 <strong>Why it works in PK:</strong> Many international clients look for Pakistanis for administrative tasks because of our lower cost compared to the West. It is <em>"Load-shedding friendly"</em> because you can do most research/email tasks on a laptop battery or phone.</li>'
+        "<li>🚀 <strong>3 Steps to Start:</strong><br>1. Master Google Sheets, Docs, and basic Email Etiquette.<br>2. Create a profile on Upwork or Worksite specifically for Data Entry or Web Research.<br>3. Join Facebook groups like Pakistan Freelancers to find sub-contracts from senior VAs.</li>"
+        "</ul>"
+        "<h4>2. Short-Form Video Editing &amp; AI Content Design</h4>"
+        "<ul>"
+        "<li>💰 <strong>Potential Income:</strong> PKR 45,000 – 150,000 / month.</li>"
+        "<li>💡 <strong>Why it works in PK:</strong> Every local brand and international creator needs daily Reels/TikToks and scroll-stopping thumbnails.</li>"
+        "</ul>"
+        "<p>⚠️ <strong>Reality Check:</strong> In Pakistan, the biggest hurdles are electricity and internet. Use your 4 hours when the light is usually available, and always keep a 4G/5G data package as a backup. Consistency is more important than talent. <strong>Behtareen!</strong></p>"
+        '<p>➡️ <strong>Next Step:</strong> Pick ONE skill from above and click <strong>"30-Day Roadmap"</strong> to get your step-by-step execution plan.</p>'
+    )
+    export_sections = [
+        ("Top Recommended Skill #1", "Virtual Assistant (Admin / Data Entry / Amazon VA)\nPotential Income: PKR 30,000 - 65,000 / month\nSteps: Master Google Sheets/Docs -> Build Upwork profile -> Partner with senior VAs"),
+        ("Top Recommended Skill #2", "Short-Form Video Editing & AI Design\nPotential Income: PKR 45,000 - 150,000 / month"),
+        ("Pakistan Reality Check", "Keep 4G/5G backup data ready and utilize peak electricity hours for heavy uploads."),
+    ]
+    return {
+        "feature": "SKILL FINDER",
+        "html": html,
+        "export_title": "ROZGARAI SKILL DISCOVERY REPORT",
+        "export_sub": "High-Demand Earning Tracks in Pakistan",
+        "export_sections": export_sections,
+        "file_prefix": "RozgarAI_Skill_Finder",
+    }
+
+
+def trigger_action(prompt_text: str, feature_tag: str = None, open_panel: str = None):
+    st.session_state.messages.append({"role": "user", "content": prompt_text})
+    reply = build_rozgar_reply(prompt_text, forced_feature=feature_tag)
+    st.session_state.messages.append({"role": "assistant", "data": reply})
+    if open_panel:
+        st.session_state.active_tool_panel = open_panel
+
+
+# ---------------------------------------------------------
+# SIDEBAR
+# ---------------------------------------------------------
+with st.sidebar:
+    st.markdown(
+        '<div class="sb-brand"><div class="sb-logo">R</div><div><div class="sb-title">RozgarAI</div><div class="sb-edition">PAKISTAN EDITION</div></div></div>',
+        unsafe_allow_html=True,
+    )
+
+    st.markdown('<div class="sb-section-label">QUICK ACTIONS</div>', unsafe_allow_html=True)
+
+    quick_actions = [
+        ("✨ Skill Finder", "What should I learn?", "Show me high-paying skills to earn money in Pakistan.", "SKILL FINDER", None),
+        ("📄 CV Maker", "Create ATS Resume", "I need a professional ATS-optimized resume for Pakistani and remote jobs.", "CV MAKER", "cv_panel"),
+        ("🗺️ 30-Day Roadmap", "Step-by-step plan", "Give me a 30-day roadmap to learn a high-demand skill and get my first client.", "30-DAY ROADMAP", None),
+        ("✉️ Proposal Gen", "Win clients fast", "Write a winning proposal for a client project on Fiverr and Upwork.", "PROPOSAL GEN", "prop_panel"),
+        ("📚 Resources", "Curated learning", "Show me some learning resources or courses for high-paying skills.", "RESOURCES", None),
+        ("⚡ Daily Hustle", "Productivity plan", "Make me a daily hustle plan for a student who wants to freelance.", "DAILY HUSTLE", None),
+        ("🎤 Interview Prep", "Ace your interviews", "Prepare me for common interview questions and salary negotiation in Pakistan.", "INTERVIEW PREP", None),
+        ("🤝 Hire Talent", "Post a job", "Help me create a job post to hire skilled Pakistani freelancers.", "HIRE TALENT", None),
+        ("🚀 More Things", "App Roadmap", "Show me the upcoming features and roadmap of RozgarAI.", "APP ROADMAP", None),
+    ]
+
+    for label, sub, prompt_msg, feat_code, panel_name in quick_actions:
+        if st.button(f"{label}  •  {sub}", key=f"sb_{feat_code}", use_container_width=True):
+            trigger_action(prompt_msg, feature_tag=feat_code, open_panel=panel_name)
+            st.rerun()
+
+    st.markdown('<div class="sb-section-label">MULTI-LINGUAL</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="sb-info-box"><div style="font-size:0.84rem; color:#E2E8F0; font-weight:600;">Bas mujh se baat karein. Urdu ho ya English.</div><div style="font-size:0.78rem; color:#34D399; margin-top:3px;">Main aap ki help karunga.</div></div>',
+        unsafe_allow_html=True,
+    )
+
+    st.markdown('<div class="sb-section-label">EARNING POTENTIAL</div>', unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="sb-info-box"><div style="font-size:0.72rem; color:#94A3B8; text-transform:uppercase; font-weight:700;">Monthly Target</div><div class="earning-val">{st.session_state.earning_potential}</div><div class="earning-bar-bg"><div class="earning-bar-fill" style="width:{st.session_state.earning_pct}%;"></div></div></div>',
+        unsafe_allow_html=True,
+    )
+
+    st.write("")
+    with st.expander(f"👤 {st.session_state.user_name} • Pakistan Region"):
+        st.session_state.user_name = st.text_input("Your Name", value=st.session_state.user_name)
+        st.session_state.lang_pref = st.selectbox(
+            "Language Style",
+            ["Roman Urdu + English", "English Only", "Urdu + English"],
+        )
+
+# ---------------------------------------------------------
+# TOP HEADER BAR
+# ---------------------------------------------------------
+top_left, top_mid, top_right = st.columns([3, 1.2, 1.3])
+with top_left:
+    st.markdown(
+        '<div class="status-indicator" style="padding-top:8px;"><span class="green-dot"></span> AI ASSISTANT ACTIVE</div>',
+        unsafe_allow_html=True,
+    )
+with top_mid:
+    if st.session_state.messages:
+        if st.button("🏠 Home Screen", use_container_width=True):
+            st.session_state.messages = []
+            st.session_state.active_tool_panel = None
+            st.rerun()
+with top_right:
+    if st.button("🚀 Boost Income", type="primary", use_container_width=True):
+        trigger_action(
+            "How can I boost my monthly income in Pakistan using high-demand digital skills?",
+            feature_tag="SKILL FINDER",
+        )
+        st.rerun()
+
+# ---------------------------------------------------------
+# INTERACTIVE INPUT DRAWERS (CV MAKER / PROPOSAL GEN)
+# ---------------------------------------------------------
+if st.session_state.active_tool_panel == "cv_panel":
+    with st.expander("📄 Customize Your CV Details (PDF & JPG Export Ready)", expanded=True):
+        uploaded_pdf = st.file_uploader("Upload Existing CV (PDF)", type=["pdf"])
+        if uploaded_pdf is not None and HAS_PYPDF:
+            reader = PdfReader(uploaded_pdf)
+            st.session_state.cv_content = "\n".join([p.extract_text() or "" for p in reader.pages])
+        st.session_state.cv_content = st.text_area("Edit Resume Content", value=st.session_state.cv_content, height=160)
+        if st.button("Update ATS CV & Generate PDF/JPG", type="primary"):
+            trigger_action("Optimize and generate my updated ATS CV.", feature_tag="CV MAKER", open_panel="cv_panel")
+            st.rerun()
+
+if st.session_state.active_tool_panel == "prop_panel":
+    with st.expander("✍️ Customize Client Project Brief for Proposal", expanded=True):
+        custom_brief = st.text_input(
+            "Enter Client Job Title / Requirements",
+            value="Build a modern Logo & Brand Identity / Web App on Fiverr",
+        )
+        if st.button("Generate Custom Proposal", type="primary"):
+            trigger_action(f"Write a proposal for: {custom_brief}", feature_tag="PROPOSAL GEN", open_panel="prop_panel")
+            st.rerun()
+
+# ---------------------------------------------------------
+# MAIN VIEW: HERO SCREEN OR CONVERSATIONAL STREAM
+# ---------------------------------------------------------
+if not st.session_state.messages:
+    st.markdown(
+        '<div class="hero-wrap">'
+        '<div class="bot-avatar-box">🤖</div>'
+        '<h1 class="hero-main-title">Start Your <span class="hero-highlight">Earning Journey</span><br>Today in Pakistan.</h1>'
+        '<p class="hero-subtext">Confused about how to earn? Ask about skills, roadmaps, or jobs. RozgarAI will guide you step-by-step.</p>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    _, center_col, _ = st.columns([1, 2.2, 1])
+    with center_col:
+        st.markdown(
+            '<div class="action-card-box"><div class="action-card-title">✨ Skill Finder</div><div class="action-card-sub">WHAT SHOULD I LEARN?</div></div>',
+            unsafe_allow_html=True,
+        )
+        if st.button("Open Skill Finder →", key="hero_skill_btn", use_container_width=True):
+            trigger_action("What skills should I learn to start earning in Pakistan?", feature_tag="SKILL FINDER")
+            st.rerun()
+
+        st.write("")
+        st.markdown(
+            '<div class="action-card-box"><div class="action-card-title">📄 CV Maker</div><div class="action-card-sub">CREATE ATS RESUME</div></div>',
+            unsafe_allow_html=True,
+        )
+        if st.button("Open CV Maker →", key="hero_cv_btn", use_container_width=True):
+            trigger_action("I need a professional ATS resume.", feature_tag="CV MAKER", open_panel="cv_panel")
+            st.rerun()
+
+        st.write("")
+        st.markdown(
+            '<div class="action-card-box"><div class="action-card-title">🗺️ 30-Day Roadmap</div><div class="action-card-sub">STEP-BY-STEP PLAN</div></div>',
+            unsafe_allow_html=True,
+        )
+        if st.button("Open 30-Day Roadmap →", key="hero_rm_btn", use_container_width=True):
+            trigger_action("Give me a 30-day roadmap to learn Video Editing and get my first client.", feature_tag="30-DAY ROADMAP")
+            st.rerun()
+
+else:
+    for m_idx, msg in enumerate(st.session_state.messages):
+        if msg["role"] == "user":
+            st.markdown(
+                f'<div class="user-msg-row"><div class="user-bubble">{msg["content"]}</div></div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            res = msg["data"]
+            clean_html = f'<div class="ai-response-card">{res["html"]}</div>'
+            # Footer badges commented out so no code appears in response:
+            # <div class="ai-footer-badges">
+            #     <span class="feature-badge">FEATURE: {res["feature"]}</span>
+            #     <span class="pk-badge">PK READY</span>
+            # </div>
+            st.markdown(clean_html, unsafe_allow_html=True)
+
+            pdf_bytes = create_pdf_bytes(res["export_title"], res["export_sub"], res["export_sections"])
+            dl_c1, dl_c2, _ = st.columns([1.2, 1.2, 2.6])
+            dl_c1.download_button(
+                "⬇️ Download PDF",
+                data=pdf_bytes,
+                file_name=f"{res['file_prefix']}.pdf",
+                mime="application/pdf",
+                key=f"pdf_dl_{m_idx}",
+                use_container_width=True,
+            )
+            if HAS_PIL:
+                jpg_bytes = create_jpg_bytes(res["export_title"], res["export_sub"], res["export_sections"])
+                dl_c2.download_button(
+                    "🖼️ Download JPG",
+                    data=jpg_bytes,
+                    file_name=f"{res['file_prefix']}.jpg",
+                    mime="image/jpeg",
+                    key=f"jpg_dl_{m_idx}",
+                    use_container_width=True,
+                )
+
+# ---------------------------------------------------------
+# QUICK SUGGESTION CHIPS & BOTTOM CHAT BAR
+# ---------------------------------------------------------
+st.write("")
+chip_cols = st.columns(4)
+chips = [
+    ("AMAZON VA", "How do I start earning as an Amazon Virtual Assistant in Pakistan?", "SKILL FINDER"),
+    ("FIGMA DESIGN", "Give me a 30-day roadmap for Figma UI/UX Design.", "30-DAY ROADMAP"),
+    ("SHOPIFY DROPSHIPPING", "How does Shopify & Markaz dropshipping work in Pakistan?", "30-DAY ROADMAP"),
+    ("VIDEO EDITING", "Give me a 30-day roadmap to learn Video Editing and get my first client.", "30-DAY ROADMAP"),
+]
+for idx, (chip_label, chip_prompt, chip_feat) in enumerate(chips):
+    if chip_cols[idx].button(chip_label, key=f"chip_{idx}", use_container_width=True):
+        trigger_action(chip_prompt, feature_tag=chip_feat)
+        st.rerun()
+
+user_typed = st.chat_input("Puchien jo aap seekhna chahte hain...")
+if user_typed:
+    trigger_action(user_typed)
+    st.rerun()
